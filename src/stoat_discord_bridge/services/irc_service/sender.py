@@ -577,5 +577,8 @@ class IrcSenderService(IrcAdminCommandsMixin, SenderService):
         await self._loop.run_in_executor(None, self._client.start)
 
     async def close(self) -> None:
+        # Stop first so the disconnect below doesn't trigger a reconnect and
+        # the reactor thread in start() can return.
+        self._client.stop()
         if self._client.connection.is_connected():
             self._client.connection.disconnect("Bridge shutting down")
