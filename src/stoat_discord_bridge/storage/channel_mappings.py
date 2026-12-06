@@ -28,6 +28,10 @@ class ChannelMapping:
     connector_id: str
     channel_id: str
     channel_name: str
+    # Set only on a row for a channel the bridge itself created as a copy of
+    # another channel (`/mirror channel`). Deleting that origin deletes the copy.
+    origin_connector_id: str | None = None
+    origin_channel_id: str | None = None
 
 
 class ChannelMappingRepository(BaseMappingRepository[ChannelMapping]):
@@ -48,6 +52,26 @@ class ChannelMappingRepository(BaseMappingRepository[ChannelMapping]):
     async def get_mapped_channels(self, bridge_group: str) -> list[ChannelMapping]:
         return await self.get_mapped(bridge_group)
 
+    async def upsert(self, mapping: ChannelMapping) -> None:
+        """Writes the mapping. The origin fields are written only when set, so
+        relinking a copy through a plain `/link` never erases its origin."""
+        await super().upsert(mapping)
+        if mapping.origin_channel_id is not None:
+            await self._collection.update_one(
+                {"platform": mapping.connector_id, "channel_id": mapping.channel_id},
+                {
+                    "$set": {
+                        "origin_platform": mapping.origin_connector_id,
+                        "origin_channel_id": mapping.origin_channel_id,
+                    }
+                },
+            )
+
+    async def get_copies_of(self, connector_id: str, channel_id: str) -> list[ChannelMapping]:
+        """Every channel the bridge created as a copy of this channel."""
+        cursor = self._collection.find({"origin_platform": connector_id, "origin_channel_id": channel_id})
+        return [_from_doc(doc) async for doc in cursor]
+
     async def delete_bridge_group(self, bridge_group: str) -> int:
         """Dissolves an entire bridge group - every member channel, not just
         one. For `/unlink channel`'s default ("all") behavior."""
@@ -60,4 +84,6 @@ def _from_doc(doc: dict) -> ChannelMapping:
         connector_id=doc["platform"],
         channel_id=doc["channel_id"],
         channel_name=doc["channel_name"],
+        origin_connector_id=doc.get("origin_platform"),
+        origin_channel_id=doc.get("origin_channel_id"),
     )

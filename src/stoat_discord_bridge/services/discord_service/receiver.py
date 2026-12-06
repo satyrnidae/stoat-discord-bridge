@@ -82,6 +82,7 @@ class DiscordReceiverService(ReceiverService):
     supports_edits = True
     supports_deletes = True
     supports_channel_rename = True
+    supports_channel_delete = True
     supports_emoji_rename = True
 
     def __init__(
@@ -439,6 +440,28 @@ class DiscordReceiverService(ReceiverService):
                 target_message_id,
                 target_channel_id,
             )
+
+    async def delete_channel(self, *, target_channel_id: str) -> bool:
+        """Delete the channel or thread. A channel that is already gone counts
+        as deleted. A delete that Discord rejects (missing permission) is logged
+        and returns False."""
+        try:
+            channel = self._client.get_channel(int(target_channel_id)) or await self._client.fetch_channel(
+                int(target_channel_id)
+            )
+        except discord.NotFound:
+            return True
+        except discord.HTTPException:
+            logger.warning("[discord:%s] couldn't resolve channel %s to delete it", self.connector_id, target_channel_id)
+            return False
+        try:
+            await channel.delete(reason="bridge channel delete sync")
+        except discord.NotFound:
+            return True
+        except discord.HTTPException:
+            logger.warning("[discord:%s] couldn't delete channel %s", self.connector_id, target_channel_id)
+            return False
+        return True
 
     async def rename_channel(self, *, target_channel_id: str, new_name: str) -> str | None:
         """Idempotent - returns the current name without an API call if the

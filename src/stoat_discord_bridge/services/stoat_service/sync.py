@@ -33,6 +33,22 @@ logger = logging.getLogger(__name__)
 class StoatSyncMixin:
     """Sync-event half of `StoatSenderService`."""
 
+    async def _handle_channel_delete(self, event) -> None:
+        """`_StoatClient.on_channel_delete`'s target - a channel was deleted.
+        Report it, so the bridge deletes the copies that it created from it.
+        Skips a channel that the cache knows belongs to another server. When the
+        channel is uncached, the bridge finds nothing to delete unless the id is
+        a mapped channel of this connector. Best-effort: a failure is logged."""
+        if self._on_channel_deleted is None:
+            return
+        channel = getattr(event, "channel", None)
+        if getattr(channel, "server_id", self.server_id) != self.server_id:
+            return
+        try:
+            await self._on_channel_deleted(self.connector_id, str(event.channel_id))
+        except Exception:
+            logger.exception("[stoat:%s] channel delete sync for %s failed", self.connector_id, event.channel_id)
+
     async def _handle_channel_create(self, channel) -> None:
         """`_StoatClient.on_server_channel_create`'s target - auto-syncs a
         newly-created channel into every other connector's own linked

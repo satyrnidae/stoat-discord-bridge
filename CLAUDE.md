@@ -385,6 +385,25 @@ bot's own id, the same way edit sync does — and `BridgeCoordinator` keeps a
 check (the uncached case on either connector) is dropped before it fans back
 out.
 
+### Channel and thread delete sync
+
+If a channel or thread is deleted, the bridge deletes the copies that it created from it
+(`BridgeCoordinator.handle_channel_deleted` -> `ReceiverService.delete_channel`, gated by
+`supports_channel_delete`). Discord and Stoat support it. IRC does not.
+
+- Only a copy that `/mirror channel` created has an origin. `ChannelLinker.link_channel(copy_of_source=True)`
+  records it on the destination row (`ChannelMapping.origin_connector_id` / `origin_channel_id`).
+- A channel that was linked with `/link channel`, or that already existed when it was mirrored, has no
+  origin. The bridge never deletes it.
+- A copy that is deleted never deletes its origin.
+- A copy of a copy is deleted too. A copy that cannot be deleted stays in its group. A group with one
+  member left is dissolved, and an IRC survivor PARTs.
+- Discord sends `on_guild_channel_delete` and `on_raw_thread_delete`. Stoat sends `on_channel_delete`.
+  The coordinator records each delete that it issues for 10 seconds, so the echo event is dropped.
+- A mirror that existed before this feature has no origin row, so it does not cascade.
+- Unverified against a live server: the Stoat `channel_delete` payload, and the permission that the bridge bot needs
+  to delete a channel (`manage_channels` on both platforms).
+
 ### Typing sync
 
 A "someone is typing" event in a bridged channel is relayed onto every other

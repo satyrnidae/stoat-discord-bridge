@@ -88,6 +88,7 @@ _EDIT_SUPPRESS_TTL = 10.0
 _HISTORY_BACKFILL_PACING = 0.35
 _DELETE_SUPPRESS_TTL = _EDIT_SUPPRESS_TTL
 _CHANNEL_RENAME_SUPPRESS_TTL = 10.0
+_CHANNEL_DELETE_SUPPRESS_TTL = 10.0
 _EMOJI_RENAME_SUPPRESS_TTL = 10.0
 # How long an edit waits for its origin message's relay to finish before
 # giving up (issue #207) - covers re-uploading a large attachment.
@@ -138,6 +139,7 @@ class BridgeCoordinator:
         # echoing back from that connector is dropped rather than fanned back
         # out - same two-layer loop guard pin/edit/delete sync use (issue #152).
         self._recent_channel_renames: dict[tuple[str, str, str], float] = {}
+        self._recent_channel_deletes: dict[tuple[str, str], float] = {}
         # Same echo guard for emote renames, keyed (connector_id, emoji_id,
         # applied_name) (issue #175).
         self._recent_emoji_renames: dict[tuple[str, str, str], float] = {}
@@ -249,6 +251,11 @@ class BridgeCoordinator:
         and the survivor told (IRC PARTs). The group is re-read after the
         delete so two targets gone in the same fan-out still dissolve it."""
         logger.warning("%s channel %s was deleted - dropping its stale link (%s)", connector_id, channel_id, exc)
+        await self._forget_channel(connector_id, channel_id)
+
+    async def _forget_channel(self, connector_id: str, channel_id: str) -> None:
+        """Remove a deleted channel's mapping. Dissolve the group if one member
+        is left, and tell that member."""
         bridge_group = await self._channel_mappings.get_bridge_group(connector_id, channel_id)
         if bridge_group is None:
             return  # already dropped
@@ -605,6 +612,52 @@ class BridgeCoordinator:
                 await self._drop_gone_channel(connector_id, channel_id, exc)
             except Exception:
                 logger.exception("delete relay from %s to %s failed", delete.origin_connector_id, connector_id)
+
+    async def handle_channel_deleted(self, origin_connector_id: str, channel_id: str) -> None:
+        """A channel or thread was deleted on `origin_connector_id`. Delete
+        every copy that the bridge created from it (`/mirror channel`), then
+        the copies of those copies. A channel that was only linked with
+        `/link channel`, or that already existed when it was mirrored, is
+        never deleted. Deleting a copy never deletes its origin. A connector
+        that cannot delete channels (IRC) keeps its copy linked or, if it is
+        the last member, unlinked. Best-effort: a failed delete is logged.
+        Loop-safe: each delete that the bridge issues is recorded for a short
+        time, so the delete event that echoes back is dropped."""
+        now = time.monotonic()
+        self._recent_channel_deletes = {
+            k: v for k, v in self._recent_channel_deletes.items() if now - v < _CHANNEL_DELETE_SUPPRESS_TTL
+        }
+        if self._recent_channel_deletes.pop((origin_connector_id, channel_id), None) is not None:
+            return  # our own delete echoing back
+        pending = [(origin_connector_id, channel_id)]
+        seen = set(pending)
+        deleted_copies: list[tuple[str, str]] = []
+        while pending:
+            connector_id, source_id = pending.pop()
+            for copy in await self._channel_mappings.get_copies_of(connector_id, source_id):
+                key = (copy.connector_id, copy.channel_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                receiver = self._receivers.get(copy.connector_id)
+                if receiver is None or not receiver.supports_channel_delete:
+                    continue
+                self._recent_channel_deletes[key] = time.monotonic()
+                try:
+                    deleted = await receiver.delete_channel(target_channel_id=copy.channel_id)
+                except Exception:
+                    logger.exception("channel delete from %s to %s failed", origin_connector_id, copy.connector_id)
+                    deleted = False
+                if not deleted:
+                    self._recent_channel_deletes.pop(key, None)
+                    continue
+                pending.append(key)
+                deleted_copies.append(key)
+        # Every deleted channel leaves its group. Forget the copies first, so
+        # the last survivor, if any, is told once.
+        for connector_id, deleted_id in deleted_copies:
+            await self._forget_channel(connector_id, deleted_id)
+        await self._forget_channel(origin_connector_id, channel_id)
 
     async def handle_channel_renamed(self, origin_connector_id: str, channel_id: str, new_name: str) -> None:
         """A channel was renamed on `origin_connector_id` (issue #152 -
@@ -1138,6 +1191,7 @@ async def run(config: BridgeConfig) -> None:
             on_role_deleted=role_grants.handle_role_deleted,
             on_channel_role_permission_changed=role_grants.handle_channel_role_permission,
             on_channel_renamed=coordinator.handle_channel_renamed,
+            on_channel_deleted=coordinator.handle_channel_deleted,
             on_emoji_renamed=coordinator.handle_emoji_renamed,
         )
         receiver = DiscordReceiverService(
@@ -1239,6 +1293,7 @@ async def run(config: BridgeConfig) -> None:
             on_role_renamed=role_grants.handle_role_renamed,
             on_role_deleted=role_grants.handle_role_deleted,
             on_channel_role_permission_changed=role_grants.handle_channel_role_permission,
+            on_channel_deleted=coordinator.handle_channel_deleted,
         )
         receiver = StoatReceiverService(
             sender,

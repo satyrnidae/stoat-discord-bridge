@@ -29,6 +29,7 @@ from stoat_discord_bridge.admin_commands import (
 from stoat_discord_bridge.config import StoatConnectorConfig
 from stoat_discord_bridge.models import StandardDelete, StandardEdit, StandardMessage, StandardPin
 from stoat_discord_bridge.services.base import (
+    OnChannelDeleted,
     OnChannelRolePermissionChanged,
     OnDelete,
     OnEdit,
@@ -112,6 +113,7 @@ class StoatSenderService(StoatLinkingMixin, StoatLookupsMixin, StoatSyncMixin, S
         on_role_renamed: "OnRoleRenamed | None" = None,
         on_role_deleted: "OnRoleDeleted | None" = None,
         on_channel_role_permission_changed: "OnChannelRolePermissionChanged | None" = None,
+        on_channel_deleted: "OnChannelDeleted | None" = None,
     ) -> None:
         # linker/emote_linker/user_linker/category_linker/role_linker are only
         # needed to serve the corresponding `/link-*` / `/link ...` commands;
@@ -143,6 +145,7 @@ class StoatSenderService(StoatLinkingMixin, StoatLookupsMixin, StoatSyncMixin, S
         self._on_member_roles_changed = on_member_roles_changed
         self._on_role_renamed = on_role_renamed
         self._on_role_deleted = on_role_deleted
+        self._on_channel_deleted = on_channel_deleted
         self._on_channel_role_permission_changed = on_channel_role_permission_changed
         self._client = _StoatClient(self, config)
         self._self_id: str | None = None

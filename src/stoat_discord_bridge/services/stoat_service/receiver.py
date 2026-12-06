@@ -68,6 +68,7 @@ class StoatReceiverService(ReceiverService):
     supports_edits = True
     supports_deletes = True
     supports_channel_rename = True
+    supports_channel_delete = True
     supports_replies = True
 
     # How long a single relayed typing indicator lingers before it's ended,
@@ -468,6 +469,20 @@ class StoatReceiverService(ReceiverService):
                 target_message_id,
                 target_channel_id,
             )
+
+    async def delete_channel(self, *, target_channel_id: str) -> bool:
+        """Delete the server channel. A channel that is already gone counts as
+        deleted. A delete that Stoat rejects (missing permission) is logged and
+        returns False."""
+        try:
+            channel = await self._sender.client.fetch_channel(target_channel_id)
+            await channel.delete()
+        except stoat.NotFound:
+            return True
+        except Exception:
+            logger.exception("[stoat:%s] channel delete sync: delete of %s failed", self.connector_id, target_channel_id)
+            return False
+        return True
 
     async def rename_channel(self, *, target_channel_id: str, new_name: str) -> str | None:
         """Idempotent - returns the current name without an edit if the

@@ -36,6 +36,8 @@ class FakeReceiver(ReceiverService):
         supports_replies: bool = False,
         supports_deletes: bool = False,
         supports_channel_rename: bool = False,
+        supports_channel_delete: bool = False,
+        channel_delete_fails: bool = False,
         supports_emoji_rename: bool = False,
         channel_name_limit: int | None = None,
         rename_fails: bool = False,
@@ -52,6 +54,9 @@ class FakeReceiver(ReceiverService):
         self.supports_replies = supports_replies
         self.supports_deletes = supports_deletes
         self.supports_channel_rename = supports_channel_rename
+        self.supports_channel_delete = supports_channel_delete
+        self._channel_delete_fails = channel_delete_fails
+        self.channel_deletes: list[str] = []
         self.supports_emoji_rename = supports_emoji_rename
         self._channel_name_limit = channel_name_limit
         self._rename_fails = rename_fails
@@ -131,6 +136,14 @@ class FakeReceiver(ReceiverService):
         self.renames.append((target_channel_id, applied))
         return applied
 
+    async def delete_channel(self, *, target_channel_id) -> bool:
+        if self._raises is not None:
+            raise self._raises
+        if self._channel_delete_fails:
+            return False
+        self.channel_deletes.append(target_channel_id)
+        return True
+
     async def rename_emoji(self, *, target_emoji_id, new_name) -> str | None:
         if self._raises is not None:
             raise self._raises
@@ -174,6 +187,26 @@ async def coordinator_parts(fake_db):
 async def _link(channel_mappings: ChannelMappingRepository, group: str, connector_id: str, channel_id: str) -> None:
     await channel_mappings.upsert(
         ChannelMapping(bridge_group=group, connector_id=connector_id, channel_id=channel_id, channel_name=channel_id)
+    )
+
+
+async def _link_copy(
+    channel_mappings: ChannelMappingRepository,
+    group: str,
+    connector_id: str,
+    channel_id: str,
+    origin: tuple[str, str],
+) -> None:
+    """Link a channel that the bridge created as a copy of `origin`."""
+    await channel_mappings.upsert(
+        ChannelMapping(
+            bridge_group=group,
+            connector_id=connector_id,
+            channel_id=channel_id,
+            channel_name=channel_id,
+            origin_connector_id=origin[0],
+            origin_channel_id=origin[1],
+        )
     )
 
 

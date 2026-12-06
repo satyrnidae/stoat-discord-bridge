@@ -248,6 +248,17 @@ class DiscordSyncMixin:
         except Exception:
             logger.exception("[discord:%s] role sync: %s role %s for %s failed", self.connector_id, "add" if add else "remove", role_id, user_id)
 
+    async def _handle_channel_delete(self, guild_id: int | None, channel_id: int) -> None:
+        """`on_guild_channel_delete` / `on_raw_thread_delete`: a channel or thread
+        of this guild was deleted. Report it, so the bridge deletes the copies
+        that it created from it. Best-effort: a failure is logged."""
+        if self._on_channel_deleted is None or guild_id != self._config.guild_id:
+            return
+        try:
+            await self._on_channel_deleted(self.connector_id, str(channel_id))
+        except Exception:
+            logger.exception("[discord:%s] channel delete sync for %s failed", self.connector_id, channel_id)
+
     async def _handle_channel_create(self, channel: discord.abc.GuildChannel) -> None:
         """A new channel appeared in this guild - if it landed inside a
         Category that's linked via /link-category, auto-sync it onto the

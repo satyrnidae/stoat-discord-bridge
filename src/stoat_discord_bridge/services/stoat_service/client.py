@@ -114,6 +114,13 @@ class _StoatClient(stoat_commands.Bot):
         # against stoat.py 1.2.1; live server unverified.
         await self._owner._handle_role_delete(event)
 
+    async def on_channel_delete(self, event, /) -> None:
+        # stoat.events.ChannelDeleteEvent (event_name 'channel_delete'):
+        # `.channel_id`, plus Optional `.channel` (cache-dependent). Also fires
+        # when a channel only became inaccessible. Verified against stoat.py
+        # 1.2.1; live server unverified.
+        await self._owner._handle_channel_delete(event)
+
     async def on_channel_update(self, event, /) -> None:
         # stoat.events.ChannelUpdateEvent (event_name 'channel_update'):
         # `.channel` (PartialChannel, the changed fields), `.before` / `.after`

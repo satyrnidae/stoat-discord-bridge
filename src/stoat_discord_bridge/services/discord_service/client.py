@@ -61,6 +61,12 @@ class _DiscordClient(discord.Client):
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
         await self._owner._handle_channel_create(channel)
 
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        await self._owner._handle_channel_delete(channel.guild.id, channel.id)
+
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        await self._owner._handle_channel_delete(payload.guild_id, payload.thread_id)
+
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
         await self._owner._handle_member_update(before, after)
 

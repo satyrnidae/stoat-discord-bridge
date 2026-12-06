@@ -168,6 +168,7 @@ class ChannelLinker:
         source_id: str,
         destination_id: str | None,
         _skip_forum_redirect: bool = False,
+        copy_of_source: bool = False,
     ) -> str:
         """Link `source`'s `source_id` channel to `destination_id` (or the
         invoking channel, if omitted) on `local_connector`. Returns a
@@ -179,7 +180,11 @@ class ChannelLinker:
         `_skip_forum_redirect` is set by `mirror_channel`'s own trailing
         `link_channel` call, which has already decided (per the destination's
         Category support) whether a Discord forum should be Category-linked -
-        so this doesn't second-guess it and reject a deliberate flat link."""
+        so this doesn't second-guess it and reject a deliberate flat link.
+
+        `copy_of_source` is set by `mirror_channel` only when it just created
+        the destination channel. The destination's row then records `source`
+        as its origin, so deleting the origin deletes this copy too."""
         _require_known_connector(self._connectors, source)
 
         source_id = await self._resolve_to_id(source, source_id)
@@ -243,6 +248,8 @@ class ChannelLinker:
                 connector_id=local_connector,
                 channel_id=destination_channel_id,
                 channel_name=destination_name,
+                origin_connector_id=source if copy_of_source else None,
+                origin_channel_id=source_id if copy_of_source else None,
             )
         )
         await self._notify_linked(source, source_id)
@@ -599,6 +606,7 @@ class ChannelLinker:
                 source_id=local_channel_id,
                 destination_id=None,
                 _skip_forum_redirect=True,
+                copy_of_source=created,
             )
         except LinkError as exc:
             return f"{dest_info.label}: {exc}"
@@ -863,6 +871,7 @@ class ChannelLinker:
                 source_id=local_channel_id,
                 destination_id=None,
                 _skip_forum_redirect=True,
+                copy_of_source=created,
             )
         except LinkError as exc:
             return f"{dest_info.label}: {exc}", None

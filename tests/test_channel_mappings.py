@@ -39,3 +39,41 @@ async def test_get_all_for_connector(fake_db):
 
     irc_only = await repo.get_all_for_connector("irc")
     assert {m.channel_id for m in irc_only} == {"#a", "#b"}
+
+
+async def test_get_copies_of_returns_only_channels_created_from_the_origin(fake_db):
+    repo = ChannelMappingRepository(fake_db)
+    await repo.upsert(ChannelMapping(bridge_group="g", connector_id="discord", channel_id="d1", channel_name="a"))
+    await repo.upsert(
+        ChannelMapping(
+            bridge_group="g",
+            connector_id="stoat",
+            channel_id="s1",
+            channel_name="a",
+            origin_connector_id="discord",
+            origin_channel_id="d1",
+        )
+    )
+    await repo.upsert(ChannelMapping(bridge_group="g", connector_id="irc", channel_id="#a", channel_name="#a"))
+
+    copies = await repo.get_copies_of("discord", "d1")
+
+    assert [(c.connector_id, c.channel_id) for c in copies] == [("stoat", "s1")]
+    assert await repo.get_copies_of("stoat", "s1") == []
+
+
+async def test_relinking_a_copy_without_an_origin_keeps_its_origin(fake_db):
+    repo = ChannelMappingRepository(fake_db)
+    await repo.upsert(
+        ChannelMapping(
+            bridge_group="g",
+            connector_id="stoat",
+            channel_id="s1",
+            channel_name="a",
+            origin_connector_id="discord",
+            origin_channel_id="d1",
+        )
+    )
+    await repo.upsert(ChannelMapping(bridge_group="g", connector_id="stoat", channel_id="s1", channel_name="b"))
+
+    assert [c.channel_id for c in await repo.get_copies_of("discord", "d1")] == ["s1"]

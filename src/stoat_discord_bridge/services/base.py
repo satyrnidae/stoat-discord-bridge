@@ -58,6 +58,9 @@ OnChannelRolePermissionChanged = Callable[..., Awaitable[None]]
 # (origin_connector_id, channel_id, new_name) - a channel was renamed on one
 # connector (issue #152 - currently Discord threads/forum posts only).
 OnChannelRenamed = Callable[[str, str, str], Awaitable[None]]
+# (origin_connector_id, channel_id) - a channel or thread was deleted on one
+# connector. The bridge deletes the copies that it created from it.
+OnChannelDeleted = Callable[[str, str], Awaitable[None]]
 # (origin_connector_id, emoji_id, new_name) - a custom emoji was renamed on one
 # connector (issue #175 - Discord only; Stoat has no emoji-update event).
 OnEmojiRenamed = Callable[[str, str, str], Awaitable[None]]
@@ -105,6 +108,7 @@ class ReceiverService(ABC):
     supports_replies: bool = False
     supports_deletes: bool = False
     supports_channel_rename: bool = False
+    supports_channel_delete: bool = False
     supports_emoji_rename: bool = False
 
     @abstractmethod
@@ -201,6 +205,13 @@ class ReceiverService(ABC):
         platform rejected the edit), matching this codebase's usual
         best-effort/log-and-swallow stance rather than raising. Only called
         when `supports_channel_rename`."""
+        raise NotImplementedError
+
+    async def delete_channel(self, *, target_channel_id: str) -> bool:
+        """Delete channel `target_channel_id`. Idempotent: a channel that is
+        already gone counts as deleted. Returns True if the channel is gone
+        afterward and False if the delete failed. Only called when
+        `supports_channel_delete`."""
         raise NotImplementedError
 
     async def rename_emoji(self, *, target_emoji_id: str, new_name: str) -> str | None:
