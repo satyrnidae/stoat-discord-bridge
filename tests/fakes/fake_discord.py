@@ -33,6 +33,13 @@ def discord_not_found(message: str = "not found") -> discord.NotFound:
     return discord.NotFound(_FakeHttpResponse(status=404, reason="Not Found"), message)
 
 
+def discord_unknown_webhook() -> discord.NotFound:
+    """A real discord.NotFound carrying Discord's 10015 "Unknown Webhook" code."""
+    return discord.NotFound(
+        _FakeHttpResponse(status=404, reason="Not Found"), {"code": 10015, "message": "Unknown Webhook"}
+    )
+
+
 def discord_forbidden(message: str = "forbidden") -> discord.Forbidden:
     """A real discord.Forbidden (403) - the entity exists, the bot can't see it."""
     return discord.Forbidden(_FakeHttpResponse(status=403, reason="Forbidden"), message)
@@ -97,6 +104,13 @@ class FakePartialMessage:
     def __init__(self) -> None:
         self.added_reactions: list[Any] = []
         self.removed_reactions: list[tuple[Any, Any]] = []
+        self.deleted = False
+        self.delete_error: BaseException | None = None
+
+    async def delete(self) -> None:
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted = True
 
     async def add_reaction(self, emoji) -> None:
         self.added_reactions.append(emoji)
@@ -149,8 +163,21 @@ class FakeWebhook:
         # per-message_id override, for testing that one already-gone post
         # doesn't stop the rest of a multi-id delete_message call.
         self.raise_on_delete: dict[int, BaseException] = {}
+        self.raise_on_edit: dict[int, BaseException] = {}
+        self.send_errors: list[BaseException] = []  # raised by the next send() calls, one each
         self.existing_attachments: dict[int, list[Any]] = {}
         self._next_message_id = 1000
+        self.destroyed = False
+        self.delete_error: BaseException | None = None
+        self._on_destroy: Any = None
+
+    async def delete(self) -> None:
+        """Deletes the webhook itself (discord.Webhook.delete)."""
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.destroyed = True
+        if self._on_destroy is not None:
+            self._on_destroy(self)
 
     async def send(
         self,
@@ -162,6 +189,8 @@ class FakeWebhook:
         thread: Any = None,
         files: Any = None,
     ) -> FakeSentMessage:
+        if self.send_errors:
+            raise self.send_errors.pop(0)
         if self._raises is not None:
             raise self._raises
         record = {"content": content, "username": username, "avatar_url": avatar_url, "thread": thread}
@@ -176,6 +205,8 @@ class FakeWebhook:
     async def edit_message(
         self, message_id: int, *, content: str, thread: Any = None, attachments: Any = None
     ) -> FakeSentMessage:
+        if message_id in self.raise_on_edit:
+            raise self.raise_on_edit[message_id]
         if self._raises is not None:
             raise self._raises
         record = {"message_id": message_id, "content": content, "thread": thread}
@@ -258,8 +289,9 @@ class FakeChannel:
         return list(self._webhooks)
 
     async def create_webhook(self, *, name: str, avatar: bytes | None = None) -> FakeWebhook:
-        webhook = FakeWebhook(id=len(self._webhooks) + len(self.created_webhooks) + 1)
+        webhook = FakeWebhook(id=100 + len(self.created_webhooks))
         webhook.created_with = {"name": name, "avatar": avatar}
+        webhook._on_destroy = lambda w: self._webhooks.remove(w) if w in self._webhooks else None
         self._webhooks.append(webhook)
         self.created_webhooks.append(webhook)
         return webhook
@@ -358,8 +390,9 @@ class FakeForumChannel(discord.ForumChannel):
         return list(self._webhooks)
 
     async def create_webhook(self, *, name: str, avatar: bytes | None = None) -> FakeWebhook:
-        webhook = FakeWebhook(id=len(self._webhooks) + len(self.created_webhooks) + 1)
+        webhook = FakeWebhook(id=100 + len(self.created_webhooks))
         webhook.created_with = {"name": name, "avatar": avatar}
+        webhook._on_destroy = lambda w: self._webhooks.remove(w) if w in self._webhooks else None
         self._webhooks.append(webhook)
         self.created_webhooks.append(webhook)
         return webhook
@@ -541,6 +574,14 @@ class FakeGuild:
         self.created_categories: list[str] = []
         self._roles: dict[int, Any] = {}
         self._guild_emojis: dict[int, Any] = {}
+        self._webhooks: list[FakeWebhook] = []
+        self.webhooks_error: BaseException | None = None
+
+    async def webhooks(self) -> list[FakeWebhook]:
+        """Guild-wide webhook listing (discord.Guild.webhooks)."""
+        if self.webhooks_error is not None:
+            raise self.webhooks_error
+        return list(self._webhooks)
 
     def add_role(self, role: Any) -> Any:
         self._roles[role.id] = role
@@ -637,6 +678,12 @@ class FakeClient:
 
     def get_guild(self, guild_id: int) -> FakeGuild | None:
         return self._guilds.get(guild_id)
+
+    async def fetch_guild(self, guild_id: int) -> FakeGuild:
+        guild = self._guilds.get(guild_id)
+        if guild is None:
+            raise discord.NotFound(_FakeHttpResponse(status=404, reason="Not Found"), "guild not found")
+        return guild
 
     def get_user(self, user_id: int) -> FakeUser | None:
         return self._users.get(user_id)

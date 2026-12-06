@@ -3,8 +3,15 @@
 Posts "as" the originating Stoat/IRC user through a per-channel Discord
 webhook (username + avatar override) rather than the bridge bot's own
 identity. `target_channel_id` is a real Discord channel id; the receiver
-resolves/creates that channel's webhook itself (cached per channel), so
-`/link channel` never needs an admin to already have a webhook URL in hand.
+creates that channel's webhook itself (cached per channel), so `/link
+channel` never needs an admin to already have a webhook URL in hand.
+
+Webhook secrets rotate on restart. When the bot connects, it deletes every
+webhook that it owns anywhere in the guild, including channels that never get
+a relay. The first relay into a channel then creates a new webhook. A leaked
+webhook URL stops working at the next restart. A message that an older
+webhook posted can no longer be edited through the new one; the edit is
+logged and skipped.
 """
 
 from __future__ import annotations
@@ -58,6 +65,14 @@ from stoat_discord_bridge.storage.user_mappings import UserMappingRepository
 
 logger = logging.getLogger(__name__)
 
+# A cached webhook that no relay used for this long is deleted (seconds).
+_WEBHOOK_IDLE_TTL = 24 * 60 * 60
+# How often the idle check runs (seconds).
+_WEBHOOK_IDLE_SWEEP_INTERVAL = 60 * 60
+
+# Discord JSON error code for "Unknown Webhook" (a deleted webhook).
+_UNKNOWN_WEBHOOK = 10015
+
 
 class DiscordReceiverService(ReceiverService):
     supports_reactions = True
@@ -95,7 +110,19 @@ class DiscordReceiverService(ReceiverService):
         self._source_forwarding = source_forwarding
         self._pronoun_forwarding = pronoun_forwarding
         self._session: aiohttp.ClientSession | None = None
+        # Webhook channel id -> the webhook created for it in this process.
         self._webhooks: dict[str, discord.Webhook] = {}
+        # Webhook channel id -> lock, so two relays racing on a channel's first
+        # use cannot rotate the webhook twice.
+        self._webhook_locks: dict[str, asyncio.Lock] = {}
+        # Webhook channel id -> monotonic time of the last relay that used it,
+        # and the background task that deletes webhooks idle for a day.
+        self._webhook_last_used: dict[str, float] = {}
+        self._idle_reaper: asyncio.Task | None = None
+        self._avatar_bytes: bytes | None = None
+        # The startup purge of the bot's webhooks runs once per process.
+        self._purge_lock = asyncio.Lock()
+        self._purged = False
         # target_channel_id -> monotonic deadline the keep-alive loop stops at,
         # and the loop task itself (one per channel currently "typing").
         self._typing_until: dict[str, float] = {}
@@ -182,17 +209,36 @@ class DiscordReceiverService(ReceiverService):
                 len(attach) if attach else 0,
                 chunk,
             )
-            try:
-                sent = await webhook.send(
-                    content=chunk,
-                    username=username,
-                    avatar_url=avatar_url,
-                    wait=True,
-                    **({"thread": thread} if thread is not None else {}),
-                    **({"files": attach} if attach else {}),
-                )
-            except Exception as exc:
-                raise PartialRelayError(ids, exc) from exc
+            for attempt in (1, 2):
+                try:
+                    sent = await webhook.send(
+                        content=chunk,
+                        username=username,
+                        avatar_url=avatar_url,
+                        wait=True,
+                        **({"thread": thread} if thread is not None else {}),
+                        **({"files": attach} if attach else {}),
+                    )
+                    break
+                except discord.NotFound as exc:
+                    if attempt == 1 and self._forget_if_unknown_webhook(webhook, exc):
+                        # Someone deleted the webhook by hand. Create a new
+                        # one and retry this chunk once.
+                        logger.warning(
+                            "[discord:%s] webhook for channel %s was deleted, recreating it",
+                            self.connector_id,
+                            target_channel_id,
+                        )
+                        try:
+                            webhook, thread = await self._get_or_create_webhook(target_channel_id)
+                        except Exception as recreate_exc:
+                            raise PartialRelayError(ids, recreate_exc) from recreate_exc
+                        for file in attach or []:
+                            file.reset()
+                        continue
+                    raise PartialRelayError(ids, exc) from exc
+                except Exception as exc:
+                    raise PartialRelayError(ids, exc) from exc
             logger.debug("[discord:%s] webhook message sent, id=%s", self.connector_id, sent.id)
             ids.append(str(sent.id))
         return ids
@@ -261,7 +307,8 @@ class DiscordReceiverService(ReceiverService):
         edit). An edit that *grew* past what the existing posts hold drops the
         overflow rather than posting new messages mid-channel out of order -
         rare, and the earlier posts still update. Best-effort: a post that's
-        since been deleted just fails its one `edit_message` and is skipped.
+        since been deleted, or that a webhook from before the last restart
+        posted, just fails its one `edit_message` and is skipped.
 
         A late link preview (`edit.new_attachments`, issue #207) is handled
         like `receive()` handles one - kept and its link stripped unless a
@@ -299,7 +346,7 @@ class DiscordReceiverService(ReceiverService):
         last = len(target_message_ids) - 1
         for index, message_id in enumerate(target_message_ids):
             attach = files and index == last
-            body = chunks[index] if index < len(chunks) else ("" if attach else "​")
+            body = chunks[index] if index < len(chunks) else ("" if attach else "\u200b")
             try:
                 if attach:
                     existing = await webhook.fetch_message(int(message_id), **thread_kwarg)
@@ -315,7 +362,8 @@ class DiscordReceiverService(ReceiverService):
                     )
                 else:
                     await webhook.edit_message(int(message_id), content=body, **thread_kwarg)
-            except discord.HTTPException:
+            except discord.HTTPException as exc:
+                self._forget_if_unknown_webhook(webhook, exc)
                 logger.warning(
                     "[discord:%s] couldn't edit relayed message %s in channel %s",
                     self.connector_id,
@@ -325,9 +373,11 @@ class DiscordReceiverService(ReceiverService):
 
     async def delete_message(self, *, target_channel_id: str, target_message_ids: list[str]) -> None:
         """Delete every webhook post the original relay produced in this
-        channel. Best-effort per id - a post that's already gone
-        (`discord.NotFound`, or any other `discord.HTTPException`) is
-        skipped rather than stopping the rest of the batch."""
+        channel. Each post is deleted through the current webhook first. A
+        post from a webhook that a restart rotated away is deleted by the bot
+        itself, which needs Manage Messages. Best-effort per id - a post that's
+        already gone (`discord.NotFound`, or any other `discord.HTTPException`)
+        is skipped rather than stopping the rest of the batch."""
         if not target_message_ids:
             return
         webhook, thread = await self._get_or_create_webhook(target_channel_id)
@@ -335,6 +385,12 @@ class DiscordReceiverService(ReceiverService):
         for message_id in target_message_ids:
             try:
                 await webhook.delete_message(int(message_id), **thread_kwarg)
+                continue
+            except discord.HTTPException as exc:
+                self._forget_if_unknown_webhook(webhook, exc)
+            try:
+                message = await self._get_partial_message(target_channel_id, message_id)
+                await message.delete()
             except discord.HTTPException:
                 logger.warning(
                     "[discord:%s] couldn't delete relayed message %s in channel %s",
@@ -601,12 +657,14 @@ class DiscordReceiverService(ReceiverService):
         except (discord.HTTPException, discord.NotFound, ValueError):
             return None
 
-    async def _get_or_create_webhook(self, channel_id: str) -> tuple[discord.Webhook, discord.Thread | None]:
+    async def _resolve_webhook_target(
+        self, channel_id: str
+    ) -> tuple[discord.abc.GuildChannel, discord.Thread | None]:
+        """The channel that owns the webhook for `channel_id`, plus the thread
+        to post into (or None)."""
         # Threads have no webhooks of their own - a webhook belongs to (and
-        # is fetched/created on) the thread's parent channel, and posting
-        # into the thread itself is done by passing thread= to
-        # Webhook.send() below. Cache under the parent's id so every thread
-        # under it shares one webhook instead of creating a new one each.
+        # is created on) the thread's parent channel, and posting into the
+        # thread itself is done by passing thread= to Webhook.send().
         channel = await self._resolve_channel(channel_id)
         thread = channel if isinstance(channel, discord.Thread) else None
         # A forum/media channel has no top-level message stream - every post has
@@ -619,32 +677,128 @@ class DiscordReceiverService(ReceiverService):
         # still points a forum id at a relay target is a leftover
         # misconfiguration, and this guard is the backstop. A *post within* a
         # forum (a discord.Thread whose parent is the ForumChannel) is fine -
-        # that's the `thread is not None` path below.
+        # that's the `thread is not None` path.
         if thread is None and isinstance(channel, discord.ForumChannel):
             raise UnsupportedRelayTargetError(
                 f"Discord channel {channel.id} is a forum/media channel - the bridge can't relay into one"
             )
-        webhook_channel = channel.parent if thread is not None else channel
-        cache_key = str(webhook_channel.id)
-        webhook = self._webhooks.get(cache_key)
+        return (channel.parent if thread is not None else channel), thread
+
+    async def _get_or_create_webhook(self, channel_id: str) -> tuple[discord.Webhook, discord.Thread | None]:
+        """The webhook to relay into `channel_id` with, plus the thread to post
+        into (or None). The first call per channel in this process rotates the
+        webhook: it deletes every webhook that the bot owns in the channel and
+        creates a new one. Later calls return that cached webhook."""
+        # A relay can arrive before the ready hook runs the purge; the purge
+        # must finish first, or it would delete the webhook created below.
+        await self.purge_bot_webhooks()
+        webhook_channel, thread = await self._resolve_webhook_target(channel_id)
+        key = str(webhook_channel.id)
+        self._webhook_last_used[key] = time.monotonic()
+        webhook = self._webhooks.get(key)
         if webhook is not None:
             return webhook, thread
-        existing = next((w for w in await webhook_channel.webhooks() if w.user == self._client.user), None)
-        if existing is not None:
-            webhook = existing
-        else:
-            # A per-message avatar_url override (the relayed sender's own
-            # avatar) is passed to webhook.send() below when available, but
-            # when it's not (e.g. sender_avatar_url couldn't be resolved),
-            # Discord falls back to the webhook's own avatar - give it the
-            # bot's, rather than Discord's blank/generic default, so an
-            # unattributable message still looks like it came from *this*
-            # bridge rather than nothing at all.
-            avatar_bytes = await self._client.user.display_avatar.read()
-            webhook = await webhook_channel.create_webhook(name="Bridge", avatar=avatar_bytes)
-            logger.info("[discord:%s] created bridge webhook in channel %s", self.connector_id, cache_key)
-        self._webhooks[cache_key] = webhook
+        lock = self._webhook_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            webhook = self._webhooks.get(key)
+            if webhook is None:
+                webhook = await self._rotate_webhook(webhook_channel)
+                self._webhooks[key] = webhook
+                self._webhook_last_used[key] = time.monotonic()
+        if self._idle_reaper is None or self._idle_reaper.done():
+            self._idle_reaper = asyncio.create_task(self._reap_idle_webhooks_forever())
         return webhook, thread
+
+    async def _reap_idle_webhooks_forever(self) -> None:
+        while True:
+            await asyncio.sleep(_WEBHOOK_IDLE_SWEEP_INTERVAL)
+            try:
+                await self._reap_idle_webhooks()
+            except Exception:
+                logger.exception("[discord:%s] idle webhook cleanup failed", self.connector_id)
+
+    async def _reap_idle_webhooks(self, now: float | None = None) -> int:
+        """Delete every cached webhook that no relay used for
+        `_WEBHOOK_IDLE_TTL` seconds, and return how many. The next relay into
+        that channel creates a new webhook."""
+        now = time.monotonic() if now is None else now
+        reaped = 0
+        for key in list(self._webhooks):
+            if now - self._webhook_last_used.get(key, now) < _WEBHOOK_IDLE_TTL:
+                continue
+            async with self._webhook_locks.setdefault(key, asyncio.Lock()):
+                webhook = self._webhooks.get(key)
+                # Check again under the lock: a relay may have used it meanwhile.
+                if webhook is None or now - self._webhook_last_used.get(key, now) < _WEBHOOK_IDLE_TTL:
+                    continue
+                del self._webhooks[key]
+                self._webhook_last_used.pop(key, None)
+            await self._delete_webhook(webhook, key)
+            reaped += 1
+            logger.info("[discord:%s] deleted idle bridge webhook in channel %s", self.connector_id, key)
+        return reaped
+
+    def _forget_if_unknown_webhook(self, webhook: discord.Webhook, exc: discord.HTTPException) -> bool:
+        """If `exc` says that `webhook` no longer exists (Discord error 10015),
+        drop it from the cache so the next use creates a new one. Returns
+        whether it did."""
+        if not isinstance(exc, discord.NotFound) or exc.code != _UNKNOWN_WEBHOOK:
+            return False
+        for key, cached in list(self._webhooks.items()):
+            if cached is webhook:
+                del self._webhooks[key]
+        return True
+
+    async def purge_bot_webhooks(self) -> None:
+        """Delete every webhook that the bot owns in the guild, once per
+        process. Runs when the bot connects, so a channel with no relays is
+        covered too. A later call waits for a purge in progress, then returns.
+        A failure is logged as an error and not retried: the per-channel
+        rotation in `_rotate_webhook` stays as a fallback."""
+        async with self._purge_lock:
+            if self._purged:
+                return
+            self._purged = True
+            try:
+                guild = self._client.get_guild(self._guild_id) or await self._client.fetch_guild(self._guild_id)
+                webhooks = await guild.webhooks()
+            except discord.HTTPException:
+                logger.error(
+                    "[discord:%s] couldn't list guild webhooks, so old bridge webhooks were NOT rotated at startup "
+                    "(the bot needs Manage Webhooks)",
+                    self.connector_id,
+                    exc_info=True,
+                )
+                return
+            owned = [w for w in webhooks if w.user == self._client.user]
+            for webhook in owned:
+                await self._delete_webhook(webhook, "guild")
+            logger.info("[discord:%s] deleted %d old bridge webhook(s) at startup", self.connector_id, len(owned))
+
+    async def _rotate_webhook(self, webhook_channel: discord.abc.GuildChannel) -> discord.Webhook:
+        key = str(webhook_channel.id)
+        for old in await webhook_channel.webhooks():
+            if old.user == self._client.user:
+                await self._delete_webhook(old, key)
+        if self._avatar_bytes is None:
+            # Discord falls back to the webhook's own avatar when a relay has
+            # no avatar_url - give it the bot's, rather than Discord's blank
+            # default.
+            self._avatar_bytes = await self._client.user.display_avatar.read()
+        webhook = await webhook_channel.create_webhook(name="Bridge", avatar=self._avatar_bytes)
+        logger.info("[discord:%s] rotated bridge webhook in channel %s", self.connector_id, key)
+        return webhook
+
+    async def _delete_webhook(self, webhook: discord.Webhook, channel_key: str) -> None:
+        try:
+            await webhook.delete()
+        except discord.HTTPException:
+            logger.warning(
+                "[discord:%s] couldn't delete old webhook %s in channel %s",
+                self.connector_id,
+                webhook.id,
+                channel_key,
+            )
 
     async def _get_partial_message(self, target_channel_id: str, target_message_id: str) -> discord.PartialMessage:
         channel = await self._resolve_channel(target_channel_id)
