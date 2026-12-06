@@ -154,7 +154,7 @@ def test_register_config_secrets_pulls_from_a_duck_typed_config():
         assert secret not in out
 
 
-_WEBHOOK_TOKEN = "FAKE-TOKEN-FAKE-TOKEN-FAKE-TOKEN-FAKE-TOKEN-FAKE-TOKEN-FAKE-TOKEN-FAKE"
+_WEBHOOK_TOKEN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 
 
 def test_webhook_url_token_is_redacted_but_the_id_is_kept():
@@ -191,7 +191,7 @@ def test_a_short_path_after_webhooks_is_left_alone():
 
 # --- generalized layers: secret-named fields, URLs, credential shapes --------
 
-_LONG = "FAKE-TOKEN-FAKE-TOKEN-FAKE-TOKEN-FAKE-TOKEN-FAKE-TOKEN-FAKE-TOKEN-FAKE"
+_LONG = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 # Repeating base64url characters in the three-part bot-token shape: matches the
 # redaction regex without resembling a real token to secret scanners.
 _BOT_TOKEN = "AAAAAAAAAAAAAAAAAAAAAAAA.BBBBBB.CCCCCCCCCCCCCCCCCCCCCCCCCCC"
