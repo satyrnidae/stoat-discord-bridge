@@ -22,6 +22,7 @@ from stoat_discord_bridge.logging_setup import (
 def _clean_secret_registry(monkeypatch):
     monkeypatch.setattr(logging_setup, "_secret_values", set())
     monkeypatch.setattr(logging_setup, "_secret_values_by_length", ())
+    monkeypatch.setattr(logging_setup, "_learned_count", 0)
     monkeypatch.delenv("LOG_REDACT_IDS", raising=False)
 
 
@@ -186,3 +187,120 @@ def test_webhook_token_is_redacted_even_when_id_redaction_is_on(monkeypatch):
 
 def test_a_short_path_after_webhooks_is_left_alone():
     assert _format("GET /webhooks/guild/list") == "INFO stoat_discord_bridge.test: GET /webhooks/guild/list"
+
+
+# --- generalized layers: secret-named fields, URLs, credential shapes --------
+
+_LONG = "aB3_dE6-gH9jK2mN5pQ8sT1vW4yZ7aB3_dE6-gH9jK2mN5pQ8sT1vW4yZ7aB3_dE6-gH"
+# Repeating base64url characters in the three-part bot-token shape: matches the
+# redaction regex without resembling a real token to secret scanners.
+_BOT_TOKEN = "AAAAAAAAAAAAAAAAAAAAAAAA.BBBBBB.CCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+
+def test_webhook_response_dump_token_field_is_redacted():
+    # The real leak: discord.py's DEBUG dump of a create/list-webhooks response.
+    body = (
+        "POST https://discord.com/api/v10/channels/814279082606592020/webhooks "
+        "has received {'id': '1579141404590866433', 'type': 1, "
+        f"'guild_id': '241971018040737792', 'name': 'bridge', 'token': '{_LONG}', "
+        "'application_id': '1021192613090558002'}"
+    )
+
+    out = _format("%s", body)
+
+    assert _LONG not in out
+    assert "'token': '***'" in out
+    assert "'id': '1579141404590866433'" in out  # ids are not credentials
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ('{"token": "%s"}', '{"token": "***"}'),
+        ("GET /x?token=%s&wait=true", "GET /x?token=***&wait=true"),
+        ("TOKEN=%s", "TOKEN=***"),
+        ("{'access_token': '%s', 'expires_in': 3600}", "{'access_token': '***', 'expires_in': 3600}"),
+        ("{'client_secret': '%s'}", "{'client_secret': '***'}"),
+        ("password: %s", "password: ***"),
+        ("X-Api-Key: %s", "X-Api-Key: ***"),
+    ],
+)
+def test_secret_named_field_is_masked_in_every_shape(line, expected):
+    out = _format("%s", line % _LONG)
+    assert _LONG not in out
+    assert out.endswith(expected)
+
+
+def test_authorization_header_goes_whole_including_the_scheme_word():
+    out = _format("Authorization: Bot %s", _LONG)
+    assert _LONG not in out
+    assert out.endswith("Authorization: ***")
+
+
+def test_already_masked_and_empty_fields_are_left_alone():
+    for line in ("{'token': '***'}", "{'token': None}", "{'password': ''}", "secret=null"):
+        assert _format("%s", line).endswith(line)
+
+
+def test_prose_mentioning_a_secret_word_is_left_alone():
+    for line in (
+        "Improper token has been passed.",
+        "token expired for user someone",
+        "no password configured",
+    ):
+        assert _format("%s", line).endswith(line)
+
+
+def test_interaction_url_token_is_redacted_but_the_id_is_kept():
+    out = _format(f"POST /api/v10/interactions/1234567890123456789/{_LONG}/callback")
+    assert _LONG not in out
+    assert "/interactions/1234567890123456789/***/callback" in out
+
+
+def test_url_userinfo_password_is_redacted_without_being_registered():
+    out = _format("connecting to mongodb://bridgeuser:s3cretp4ssw0rd@db.example:27017/bridge")
+    assert "s3cretp4ssw0rd" not in out
+    assert "mongodb://bridgeuser:***@db.example:27017/bridge" in out
+
+
+def test_bearer_credential_is_redacted_without_a_field_name():
+    out = _format("sending Bearer %s upstream", _LONG)
+    assert _LONG not in out
+    assert "Bearer ***" in out
+
+
+def test_discord_bot_token_shape_is_redacted_anywhere():
+    out = _format("startup failed with %s", _BOT_TOKEN)
+    assert _BOT_TOKEN not in out
+
+
+def test_jwt_shape_is_redacted_anywhere():
+    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r"
+    assert jwt not in _format("session %s", jwt)
+
+
+def test_dotted_logger_and_module_names_are_not_mistaken_for_tokens():
+    line = "stoat_discord_bridge.services.discord_service.receiver: relayed"
+    assert _format("%s", line).endswith(line)
+
+
+def test_a_secret_learned_from_a_field_is_scrubbed_when_it_appears_bare_later():
+    _format("{'token': '%s'}", _LONG)
+
+    out = _format("rotating webhook with %s", _LONG)
+
+    assert _LONG not in out
+
+
+def test_short_field_values_are_not_learned_as_blanket_secrets():
+    _format("password: hunter22")  # field is masked, but the word isn't registered
+
+    assert _format("hunter22 is a fine word").endswith("hunter22 is a fine word")
+
+
+def test_learned_secrets_are_capped(monkeypatch):
+    monkeypatch.setattr(logging_setup, "_learned_count", logging_setup._MAX_LEARNED)
+
+    _format("{'token': '%s'}", _LONG)
+
+    assert _LONG not in logging_setup._secret_values
