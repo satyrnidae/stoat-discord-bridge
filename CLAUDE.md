@@ -15,8 +15,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 A multi-way chat bridge across any number of Discord, Stoat, and IRC servers,
 configured entirely in `config.yaml` (no code changes needed to add another
 server). Incoming messages are relayed into Discord "as" the originating
-Stoat/IRC user via per-channel webhooks (username + avatar override), rather
-than posting under the bridge bot's own identity.
+Stoat/IRC user via a per-channel webhook (username + avatar override), rather
+than posting under the bridge bot's own identity. Webhook secrets rotate on
+every restart: when the bot connects, it deletes every webhook it owns in the
+guild (including channels with no recent relays), and the first relay into a
+channel creates a new one. A webhook that no relay used for a day is deleted
+and recreated on the next relay. A message that a pre-restart webhook posted can no
+longer be edited (the edit is logged and skipped) and is deleted by the bot
+itself, which needs Manage Messages.
 
 **Status: scaffolding only.** Discord/Stoat sender connections and the
 Discord/Stoat receivers (webhook/masquerade posting) work. IRC's receiver and

@@ -1153,6 +1153,9 @@ async def run(config: BridgeConfig) -> None:
             pronoun_forwarding=dc.pronoun_forwarding,
         )
         coordinator.register_receiver(receiver)
+        # Rotate webhook secrets: delete the bot's old guild webhooks on every
+        # connect, before any relay creates one.
+        sender.add_ready_hook(receiver.purge_bot_webhooks)
         # A connector counts toward voice-bridging eligibility only if both
         # the bridge-wide switch and this connector's own opt-out allow it
         # (issue #113) - otherwise its channels are never reported as voice.

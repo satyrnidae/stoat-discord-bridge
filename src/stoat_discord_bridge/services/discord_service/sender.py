@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
 import discord
@@ -144,6 +145,8 @@ class DiscordSenderService(DiscordLinkingMixin, DiscordLookupsMixin, DiscordSync
         self._on_channel_renamed = on_channel_renamed
         self._on_emoji_renamed = on_emoji_renamed
         self._commands_synced = False
+        # Callbacks run first on every ready (see `add_ready_hook`).
+        self._ready_hooks: list[Callable[[], Awaitable[None]]] = []
         # Discord thread auto-mirror (_handle_thread_create) bookkeeping - see
         # both methods' docstrings. _pending_thread_starter maps a thread id
         # whose mirror is in flight to its buffered starter message (None until
@@ -165,8 +168,18 @@ class DiscordSenderService(DiscordLinkingMixin, DiscordLookupsMixin, DiscordSync
     def client(self) -> discord.Client:
         return self._client
 
+    def add_ready_hook(self, hook: Callable[[], Awaitable[None]]) -> None:
+        """Register a coroutine function that `_handle_ready` awaits before
+        anything else. A failing hook is logged and never stops the rest."""
+        self._ready_hooks.append(hook)
+
     async def _handle_ready(self) -> None:
         self._health.mark_connected(self.connector_id)
+        for hook in self._ready_hooks:
+            try:
+                await hook()
+            except Exception:
+                logger.exception("[discord:%s] ready hook failed", self.connector_id)
         if not self._commands_synced:
             try:
                 synced = await self.tree.sync(guild=self._guild)

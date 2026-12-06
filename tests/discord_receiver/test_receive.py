@@ -8,7 +8,7 @@ import pytest
 from stoat_discord_bridge.services.base import PartialRelayError
 from stoat_discord_bridge.services.discord_service import DiscordReceiverService
 from stoat_discord_bridge.storage.user_mappings import UserMapping, UserMappingRepository
-from tests.fakes.fake_discord import FakeAsset, FakeChannel, FakeClient, FakeGuild, FakeUser
+from tests.fakes.fake_discord import FakeAsset, FakeChannel, FakeClient, FakeGuild, FakeUser, discord_forbidden, discord_not_found, discord_unknown_webhook
 from tests.discord_receiver.conftest import _edit, _make_receiver, _message
 
 
@@ -41,8 +41,8 @@ async def test_receive_and_edit_neutralize_a_literal_mass_ping():
     )
 
     webhook = channel.created_webhooks[0]
-    assert webhook.sent[0]["content"] == "> Hello @​everyone"
-    assert webhook.edited[0]["content"] == "now @​here"
+    assert webhook.sent[0]["content"] == "> Hello @\u200beveryone"
+    assert webhook.edited[0]["content"] == "now @\u200bhere"
 
 
 async def test_edit_message_patches_the_relayed_webhook_post():
@@ -66,7 +66,7 @@ async def test_edit_message_blanks_the_posts_a_shortened_edit_no_longer_fills():
     )
 
     webhook = channel.created_webhooks[0]
-    assert [(e["message_id"], e["content"]) for e in webhook.edited] == [(1000, "now short"), (1001, "​")]
+    assert [(e["message_id"], e["content"]) for e in webhook.edited] == [(1000, "now short"), (1001, "\u200b")]
 
 
 async def test_edit_message_matches_each_split_chunk_to_its_post(monkeypatch):
@@ -83,6 +83,20 @@ async def test_edit_message_matches_each_split_chunk_to_its_post(monkeypatch):
     assert [e["content"] for e in webhook.edited] == ["abcde", "fghij"]
 
 
+async def test_edit_message_skips_a_post_the_rotated_webhook_cannot_edit():
+    client = FakeClient()
+    channel = client.add_channel(FakeChannel(id=42))
+    receiver = _make_receiver(client)
+    webhook, _thread = await receiver._get_or_create_webhook("42")
+    webhook.raise_on_edit[1000] = discord_forbidden()
+
+    await receiver.edit_message(
+        target_channel_id="42", target_message_ids=["1000", "1001"], edit=_edit(new_content_markdown="abc")
+    )  # must not raise
+
+    assert [e["message_id"] for e in webhook.edited] == [1001]
+
+
 # ---------------------------------------------------------------- delete_message
 
 
@@ -95,6 +109,20 @@ async def test_delete_message_deletes_every_post_through_the_webhook():
 
     webhook = channel.created_webhooks[0]
     assert webhook.deleted == [1000, 1001]
+    assert channel.partial_messages == {}
+
+
+async def test_delete_message_falls_back_to_the_bot_for_a_post_the_webhook_cannot_delete():
+    client = FakeClient()
+    channel = client.add_channel(FakeChannel(id=42))
+    receiver = _make_receiver(client)
+    webhook, _thread = await receiver._get_or_create_webhook("42")
+    webhook.raise_on_delete[1000] = discord_forbidden()
+
+    await receiver.delete_message(target_channel_id="42", target_message_ids=["1000", "1001"])
+
+    assert webhook.deleted == [1001]
+    assert channel.partial_messages[1000].deleted
 
 
 async def test_delete_message_swallows_an_already_gone_post_and_continues():
@@ -102,9 +130,9 @@ async def test_delete_message_swallows_an_already_gone_post_and_continues():
     channel = client.add_channel(FakeChannel(id=42))
     receiver = _make_receiver(client)
     webhook, _thread = await receiver._get_or_create_webhook("42")
-    webhook.raise_on_delete[1000] = discord.NotFound(
-        SimpleNamespace(status=404, reason="Not Found"), "Unknown Message"
-    )
+    gone = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+    webhook.raise_on_delete[1000] = gone
+    channel.get_partial_message(1000).delete_error = gone
 
     await receiver.delete_message(target_channel_id="42", target_message_ids=["1000", "1001"])  # must not raise
 
@@ -147,6 +175,76 @@ async def test_receive_raises_partial_relay_error_and_keeps_ids_already_sent(mon
         await receiver.receive(_message(content_markdown="abcdefghij"), target_channel_id="42")
 
     assert len(exc_info.value.partial_ids) == 1
+
+
+# ---------------------------------------------------------- hand-deleted webhooks
+
+
+async def test_receive_recreates_a_webhook_that_was_deleted_by_hand():
+    client = FakeClient()
+    channel = client.add_channel(FakeChannel(id=42))
+    receiver = _make_receiver(client)
+    stale, _thread = await receiver._get_or_create_webhook("42")
+    stale.send_errors.append(discord_unknown_webhook())
+
+    ids = await receiver.receive(_message(), target_channel_id="42")
+
+    fresh = channel.created_webhooks[1]
+    assert fresh is not stale
+    assert [c["content"] for c in fresh.sent] == ["hello"]
+    assert ids == ["1000"]
+    assert (await receiver._get_or_create_webhook("42"))[0] is fresh  # cached again
+
+
+async def test_receive_recreates_the_webhook_only_once_per_chunk():
+    client = FakeClient()
+    channel = client.add_channel(FakeChannel(id=42))
+    receiver = _make_receiver(client)
+    stale, _thread = await receiver._get_or_create_webhook("42")
+    stale.send_errors.append(discord_unknown_webhook())
+    receiver_create = channel.create_webhook
+
+    async def create_broken_webhook(**kwargs):
+        webhook = await receiver_create(**kwargs)
+        webhook.send_errors.append(discord_unknown_webhook())
+        return webhook
+
+    channel.create_webhook = create_broken_webhook
+
+    with pytest.raises(PartialRelayError):
+        await receiver.receive(_message(), target_channel_id="42")
+
+    assert len(channel.created_webhooks) == 2
+
+
+async def test_receive_does_not_recreate_the_webhook_for_another_not_found():
+    client = FakeClient()
+    channel = client.add_channel(FakeChannel(id=42))
+    receiver = _make_receiver(client)
+    webhook, _thread = await receiver._get_or_create_webhook("42")
+    webhook.send_errors.append(discord_not_found())  # e.g. a deleted thread, not code 10015
+
+    with pytest.raises(PartialRelayError):
+        await receiver.receive(_message(), target_channel_id="42")
+
+    assert channel.created_webhooks == [webhook]
+
+
+async def test_a_failed_edit_or_delete_on_a_deleted_webhook_drops_it_from_the_cache():
+    client = FakeClient()
+    channel = client.add_channel(FakeChannel(id=42))
+    receiver = _make_receiver(client)
+    stale, _thread = await receiver._get_or_create_webhook("42")
+    stale.raise_on_edit[1000] = discord_unknown_webhook()
+    stale.raise_on_delete[1000] = discord_unknown_webhook()
+
+    await receiver.edit_message(target_channel_id="42", target_message_ids=["1000"], edit=_edit())
+    assert (await receiver._get_or_create_webhook("42"))[0] is not stale
+
+    fresh = channel.created_webhooks[-1]
+    fresh.raise_on_delete[1000] = discord_unknown_webhook()
+    await receiver.delete_message(target_channel_id="42", target_message_ids=["1000"])
+    assert (await receiver._get_or_create_webhook("42"))[0] is not fresh
 
 
 # ---------------------------------------------------------- linked-user masquerade

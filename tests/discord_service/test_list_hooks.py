@@ -125,3 +125,27 @@ async def test_handle_ready_swallows_a_failing_chunk(monkeypatch):
     assert synced == [True]  # ready handler carried on to the command sync
 
 
+
+
+async def test_handle_ready_runs_the_ready_hooks_and_survives_a_failing_one(monkeypatch):
+    sender = _make_sender(FakeLinker())
+    monkeypatch.setattr(sender, "_guild_or_none", lambda: None)
+    calls = []
+
+    async def _synced(*a, **k):
+        return []
+
+    async def failing():
+        calls.append("failing")
+        raise RuntimeError("boom")
+
+    async def working():
+        calls.append("working")
+
+    monkeypatch.setattr(sender.tree, "sync", _synced)
+    sender.add_ready_hook(failing)
+    sender.add_ready_hook(working)
+
+    await sender._handle_ready()  # must not raise
+
+    assert calls == ["failing", "working"]
