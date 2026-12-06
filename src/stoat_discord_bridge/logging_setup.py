@@ -15,7 +15,7 @@ bridge's own level, to keep INFO-level output readable.
 Secret redaction (issue #59): a `_RedactingFormatter` sits on the stream
 handler and scrubs anything sensitive out of every line - message, args, and
 exception traceback alike - before it reaches stderr (and hence `docker
-logs`). Two layers, always on:
+logs`). Three layers, always on:
 
 * **Known secret values.** `register_config_secrets()` is called from
   `__main__.main()` right after `load_config()` and feeds
@@ -23,6 +23,9 @@ logs`). Two layers, always on:
   tokens, the IRC NickServ/OPER passwords, and any userinfo embedded in the
   Mongo URI - plus the 1Password service-account token if one is in the
   environment. Each is replaced by `***` wherever it appears verbatim.
+* **Webhook URLs.** A `/webhooks/<id>/<token>` path has its token replaced
+  by `***`, because the bridge creates webhooks at runtime and no config
+  value covers them. discord.py logs this URL at DEBUG.
 * **Credential-bearing IRC protocol lines.** The `irc` library logs raw
   `TO SERVER:` / `FROM SERVER:` lines at DEBUG; `OPER`, `PASS`, and
   `NickServ IDENTIFY` carry a password inline regardless of whether that
@@ -78,6 +81,12 @@ _IRC_CRED_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+# A Discord webhook (or interaction follow-up) URL: `/webhooks/<id>/<token>`.
+# The token is a secret that the bridge creates at runtime, so it is never in
+# the registered config values. discord.py logs the full URL at DEBUG, which
+# `LOG_LEVEL=DEBUG` turns on. The id and the path stay; only the token goes.
+_WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/\d{15,25}/)[A-Za-z0-9_-]{20,}")
+
 # Discord snowflakes (17-20 digits) and Stoat/ULID ids (26 Crockford-base32
 # chars). Only consulted when LOG_REDACT_IDS is set.
 _SNOWFLAKE_RE = re.compile(r"\b\d{17,20}\b")
@@ -115,6 +124,8 @@ def _redact(text: str) -> str:
             text = text.replace(secret, _REDACTED)
 
     text = _IRC_CRED_RE.sub(lambda m: m.group(1) + _REDACTED, text)
+    # Before the id pass below, which would otherwise split the URL.
+    text = _WEBHOOK_TOKEN_RE.sub(lambda m: m.group(1) + _REDACTED, text)
 
     if _redact_ids_enabled():
         text = _SNOWFLAKE_RE.sub(_REDACTED, text)

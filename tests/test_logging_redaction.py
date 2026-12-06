@@ -151,3 +151,38 @@ def test_register_config_secrets_pulls_from_a_duck_typed_config():
     )
     for secret in ("discord-token-abcdef", "stoat-token-ghijkl", "ns-pw-mnopqr", "oper-pw-stuvwx"):
         assert secret not in out
+
+
+_WEBHOOK_TOKEN = "aB3_dE6-gH9jK2mN5pQ8sT1vW4yZ7aB3_dE6-gH9jK2mN5pQ8sT1vW4yZ7aB3_dE6-gH"
+
+
+def test_webhook_url_token_is_redacted_but_the_id_is_kept():
+    url = f"https://discord.com/api/v10/webhooks/1234567890123456789/{_WEBHOOK_TOKEN}?wait=true"
+
+    out = _format("Webhook ID 1234567890123456789 with POST %s has returned status code 200", url)
+
+    assert _WEBHOOK_TOKEN not in out
+    assert "/webhooks/1234567890123456789/***?wait=true" in out
+
+
+def test_webhook_url_token_is_redacted_in_a_traceback():
+    try:
+        raise RuntimeError(f"POST https://discord.com/api/webhooks/1234567890123456789/{_WEBHOOK_TOKEN} failed")
+    except RuntimeError:
+        import sys
+
+        out = _format("send failed", exc_info=sys.exc_info())
+
+    assert _WEBHOOK_TOKEN not in out
+
+
+def test_webhook_token_is_redacted_even_when_id_redaction_is_on(monkeypatch):
+    monkeypatch.setenv("LOG_REDACT_IDS", "1")
+
+    out = _format(f"POST /webhooks/1234567890123456789/{_WEBHOOK_TOKEN}")
+
+    assert _WEBHOOK_TOKEN not in out
+
+
+def test_a_short_path_after_webhooks_is_left_alone():
+    assert _format("GET /webhooks/guild/list") == "INFO stoat_discord_bridge.test: GET /webhooks/guild/list"
