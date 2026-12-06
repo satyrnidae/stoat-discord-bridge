@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import ssl
+import threading
 from typing import TYPE_CHECKING
 
 import irc.bot
@@ -76,6 +77,29 @@ class _IrcClient(irc.bot.SingleServerIRCBot):
             **username_kwarg,
         )
         self._owner = owner
+        self._stopping = threading.Event()
+
+    def start(self) -> None:
+        """Run the reactor until `stop()` is called.
+
+        The stock `SingleServerIRCBot.start()` ends in
+        `reactor.process_forever()`, which has no exit condition, so the
+        thread it runs on (an asyncio executor thread) could never finish and
+        `asyncio.run()` hung in `shutdown_default_executor()` after any other
+        connector crashed - no traceback, no exit, no container restart."""
+        self._connect()
+        while not self._stopping.is_set():
+            self.reactor.process_once(timeout=0.2)
+
+    def stop(self) -> None:
+        self._stopping.set()
+
+    def _on_disconnect(self, connection, event) -> None:
+        # The stock handler schedules a reconnect; skip it once shutting down.
+        if self._stopping.is_set():
+            self.channels = irc.bot.IRCDict()
+            return
+        super()._on_disconnect(connection, event)
 
     def on_welcome(self, connection, event) -> None:
         self._owner._handle_welcome(connection)
